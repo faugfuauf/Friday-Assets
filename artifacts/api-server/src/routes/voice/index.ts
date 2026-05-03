@@ -2,7 +2,7 @@ import { Router } from "express";
 
 const router = Router();
 
-const DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"; // Rachel — warm, natural female
+const DEFAULT_VOICE_ID = "cgSgspJ2msm6clMCkdW9"; // Jessica — playful, bright, warm (free tier)
 const ELEVENLABS_MODEL = "eleven_turbo_v2_5";
 
 // POST /api/voice/speak
