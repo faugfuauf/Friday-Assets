@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback } from "react";
+import { useEffect, useState, useRef } from "react";
 import {
   useListAnthropicConversations,
   useCreateAnthropicConversation,
@@ -6,8 +6,9 @@ import {
   getGetAnthropicConversationQueryKey,
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Send, Sparkles, MoreHorizontal, Volume2, VolumeX, Play, Pause } from "lucide-react";
+import { Send, Sparkles, Volume2, VolumeX, Play, Pause, Trash2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import fridayAvatar from "/friday-avatar.png";
 
 type Message = {
   id: number;
@@ -17,41 +18,75 @@ type Message = {
   createdAt: string;
 };
 
-// ---------- Voice helpers ----------
-const BASE = () => import.meta.env.BASE_URL.replace(/\/$/, "");
+// ---------- Web Audio (mobile-safe) ----------
+// iOS Safari blocks HTMLAudioElement autoplay. We use AudioContext instead,
+// which works after the context is unlocked by a user gesture (first send tap).
+let sharedAudioCtx: AudioContext | null = null;
 
-async function speakText(text: string): Promise<HTMLAudioElement | null> {
+function getAudioContext(): AudioContext {
+  if (!sharedAudioCtx) {
+    sharedAudioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+  }
+  return sharedAudioCtx;
+}
+
+async function unlockAudio() {
+  const ctx = getAudioContext();
+  if (ctx.state === "suspended") {
+    await ctx.resume();
+  }
+  // Play a short silent buffer to fully ungate iOS
+  const buf = ctx.createBuffer(1, 1, 22050);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  src.start(0);
+}
+
+async function fetchAudioBuffer(text: string): Promise<AudioBuffer | null> {
+  const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
   try {
-    const resp = await fetch(`${BASE()}/api/voice/speak`, {
+    const resp = await fetch(`${BASE}/api/voice/speak`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text }),
     });
     if (!resp.ok) return null;
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    return audio;
+    const arrayBuf = await resp.arrayBuffer();
+    const ctx = getAudioContext();
+    return await ctx.decodeAudioData(arrayBuf);
   } catch {
     return null;
   }
 }
 
-// ---------- Waveform bars (animated when playing) ----------
+interface PlaybackHandle {
+  source: AudioBufferSourceNode;
+  stop: () => void;
+}
+
+function playBuffer(buffer: AudioBuffer, onEnd: () => void): PlaybackHandle {
+  const ctx = getAudioContext();
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  source.onended = onEnd;
+  source.start(0);
+  return { source, stop: () => { try { source.stop(); } catch {} } };
+}
+
+// ---------- Waveform bars ----------
 function WaveformBars({ playing }: { playing: boolean }) {
-  const bars = [3, 5, 8, 5, 4, 7, 9, 6, 4, 8, 5, 3];
+  const heights = [3, 6, 9, 6, 4, 8, 10, 7, 4, 9, 6, 3];
   return (
     <div className="flex items-center gap-[2px] h-5">
-      {bars.map((h, i) => (
+      {heights.map((h, i) => (
         <div
           key={i}
-          className={cn(
-            "w-[2px] rounded-full bg-current transition-all",
-            playing ? "animate-wave" : "opacity-60"
-          )}
+          className={cn("w-[2px] rounded-full bg-current transition-all duration-200")}
           style={{
             height: playing ? `${h}px` : "3px",
-            animationDelay: playing ? `${i * 60}ms` : "0ms",
+            animation: playing ? `wave 1s ease-in-out ${i * 60}ms infinite` : "none",
           }}
         />
       ))}
@@ -59,75 +94,79 @@ function WaveformBars({ playing }: { playing: boolean }) {
   );
 }
 
-// ---------- Voice message bubble (FRIDAY only) ----------
+// ---------- FRIDAY voice bubble ----------
 function VoiceBubble({
   messageId,
   content,
   timeString,
   playingId,
   setPlayingId,
-  audioCache,
+  bufferCache,
+  currentPlayback,
 }: {
   messageId: number;
   content: string;
   timeString: string;
   playingId: number | null;
   setPlayingId: (id: number | null) => void;
-  audioCache: React.MutableRefObject<Map<number, HTMLAudioElement>>;
+  bufferCache: React.MutableRefObject<Map<number, AudioBuffer>>;
+  currentPlayback: React.MutableRefObject<PlaybackHandle | null>;
 }) {
   const isPlaying = playingId === messageId;
   const [loading, setLoading] = useState(false);
 
-  const togglePlay = async () => {
-    // Pause any current audio
-    if (playingId !== null && playingId !== messageId) {
-      const prev = audioCache.current.get(playingId);
-      if (prev) { prev.pause(); prev.currentTime = 0; }
+  const stopCurrent = () => {
+    if (currentPlayback.current) {
+      currentPlayback.current.stop();
+      currentPlayback.current = null;
     }
+  };
+
+  const togglePlay = async () => {
+    // Unlock AudioContext synchronously in this user gesture (critical for iOS Safari)
+    const ctx = getAudioContext();
+    if (ctx.state === "suspended") ctx.resume();
 
     if (isPlaying) {
-      const audio = audioCache.current.get(messageId);
-      if (audio) { audio.pause(); audio.currentTime = 0; }
+      stopCurrent();
       setPlayingId(null);
       return;
     }
+    stopCurrent();
 
-    // Check cache first
-    let audio = audioCache.current.get(messageId);
-    if (!audio) {
+    let buf = bufferCache.current.get(messageId);
+    if (!buf) {
       setLoading(true);
-      audio = await speakText(content);
+      buf = (await fetchAudioBuffer(content)) ?? undefined;
       setLoading(false);
-      if (!audio) return;
-      audioCache.current.set(messageId, audio);
+      if (!buf) return;
+      bufferCache.current.set(messageId, buf);
     }
 
     setPlayingId(messageId);
-    audio.currentTime = 0;
-    audio.play();
-    audio.onended = () => setPlayingId(null);
+    currentPlayback.current = playBuffer(buf, () => setPlayingId(null));
   };
 
   return (
     <div className="flex flex-col gap-1 items-start w-full animate-message-slide">
       <div className="flex items-end gap-2 max-w-[85%]">
-        <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-primary to-accent shrink-0 flex items-center justify-center shadow-sm">
-          <span className="text-white font-serif italic text-[10px]">F</span>
-        </div>
-        <div className="px-4 py-3 rounded-2xl rounded-bl-sm bg-secondary/80 border border-white/5 text-foreground shadow-sm backdrop-blur-md">
-          {/* Text content */}
-          <p className="text-[14px] leading-relaxed whitespace-pre-wrap font-sans mb-2 text-foreground/90">
+        <img
+          src={fridayAvatar}
+          alt="FRIDAY"
+          className="w-7 h-7 rounded-full object-cover shrink-0 shadow-md ring-1 ring-primary/30"
+        />
+        <div className="px-4 py-3 rounded-2xl rounded-bl-sm bg-white/5 border border-white/8 text-foreground shadow-lg backdrop-blur-md">
+          <p className="text-[14.5px] leading-relaxed whitespace-pre-wrap font-sans mb-2.5 text-foreground/90">
             {content}
           </p>
-          {/* Voice player row */}
-          <div className="flex items-center gap-3 mt-1">
+          <div className="flex items-center gap-2.5">
             <button
               onClick={togglePlay}
               disabled={loading}
               className={cn(
                 "w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-all",
                 isPlaying
-                  ? "bg-primary text-white shadow-md shadow-primary/30"
+                  ? "bg-primary text-white shadow-md shadow-primary/40"
                   : "bg-primary/20 text-primary hover:bg-primary/30"
               )}
             >
@@ -139,13 +178,35 @@ function VoiceBubble({
                 <Play className="w-3 h-3 ml-0.5" />
               )}
             </button>
-            <div className={cn("text-primary transition-colors", !isPlaying && "text-primary/40")}>
+            <div className={cn("transition-colors", isPlaying ? "text-primary" : "text-primary/35")}>
               <WaveformBars playing={isPlaying} />
             </div>
           </div>
         </div>
       </div>
-      <span className="text-[10px] text-muted-foreground/60 font-medium px-8 text-left">
+      <span className="text-[10px] text-muted-foreground/50 font-medium px-10 text-left">
+        {timeString}
+      </span>
+    </div>
+  );
+}
+
+// ---------- User bubble ----------
+function UserBubble({ message }: { message: Message }) {
+  const timeString = new Date(message.createdAt).toLocaleTimeString([], {
+    hour: "2-digit", minute: "2-digit",
+  });
+  return (
+    <div className="flex flex-col gap-1 w-full animate-message-slide items-end">
+      <div className="flex items-end gap-2 max-w-[80%] flex-row-reverse">
+        <div className="px-4 py-3 rounded-2xl rounded-br-sm shadow-lg relative overflow-hidden bg-primary/90 text-white border border-primary/20">
+          <div className="absolute inset-0 bg-gradient-to-br from-white/10 to-transparent" />
+          <p className="text-[14.5px] leading-relaxed whitespace-pre-wrap font-sans relative z-10">
+            {message.content}
+          </p>
+        </div>
+      </div>
+      <span className="text-[10px] text-muted-foreground/50 font-medium px-3 text-right">
         {timeString}
       </span>
     </div>
@@ -161,11 +222,16 @@ export default function ChatPage() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [playingId, setPlayingId] = useState<number | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [isClearing, setIsClearing] = useState(false);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const audioCache = useRef<Map<number, HTMLAudioElement>>(new Map());
-  // Track IDs of messages that have already been auto-played
+  const bufferCache = useRef<Map<number, AudioBuffer>>(new Map());
+  const currentPlayback = useRef<PlaybackHandle | null>(null);
   const autoPlayedIds = useRef<Set<number>>(new Set());
+  const audioUnlocked = useRef(false);
+  const hasInitialized = useRef(false);
 
   const { data: conversations, isLoading: isConversationsLoading } = useListAnthropicConversations();
   const createConversation = useCreateAnthropicConversation();
@@ -179,8 +245,7 @@ export default function ChatPage() {
     }
   );
 
-  const hasInitialized = useRef(false);
-
+  // Init conversation
   useEffect(() => {
     if (isConversationsLoading || !conversations || hasInitialized.current) return;
     hasInitialized.current = true;
@@ -189,7 +254,7 @@ export default function ChatPage() {
     } else {
       createConversation.mutate(
         { data: { title: "Chat with FRIDAY" } },
-        { onSuccess: (newConv) => setActiveConversationId(newConv.id) }
+        { onSuccess: (c) => setActiveConversationId(c.id) }
       );
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -202,9 +267,9 @@ export default function ChatPage() {
     }
   }, [conversationData?.messages, streamingText]);
 
-  // Auto-play new FRIDAY messages (only the most recent one, once)
+  // Auto-play new FRIDAY messages
   useEffect(() => {
-    if (!voiceEnabled || !conversationData?.messages) return;
+    if (!voiceEnabled || !conversationData?.messages || !audioUnlocked.current) return;
     const msgs = conversationData.messages as Message[];
     const last = msgs[msgs.length - 1];
     if (!last || last.role !== "assistant") return;
@@ -212,23 +277,71 @@ export default function ChatPage() {
     autoPlayedIds.current.add(last.id);
 
     (async () => {
-      const audio = await speakText(last.content);
-      if (!audio) return;
-      audioCache.current.set(last.id, audio);
-      // Stop any currently playing
-      if (playingId !== null) {
-        const prev = audioCache.current.get(playingId);
-        if (prev) { prev.pause(); prev.currentTime = 0; }
+      let buf = bufferCache.current.get(last.id);
+      if (!buf) {
+        buf = await fetchAudioBuffer(last.content) ?? undefined;
+        if (!buf) return;
+        bufferCache.current.set(last.id, buf);
+      }
+      if (currentPlayback.current) {
+        currentPlayback.current.stop();
+        currentPlayback.current = null;
       }
       setPlayingId(last.id);
-      audio.play();
-      audio.onended = () => setPlayingId(null);
+      currentPlayback.current = playBuffer(buf, () => setPlayingId(null));
     })();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationData?.messages, voiceEnabled]);
 
+  // Close menu on outside click
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handler = () => setMenuOpen(false);
+    document.addEventListener("click", handler);
+    return () => document.removeEventListener("click", handler);
+  }, [menuOpen]);
+
+  const handleClearChat = async () => {
+    if (!activeConversationId || isClearing) return;
+    setMenuOpen(false);
+    setIsClearing(true);
+
+    // Stop any playing audio
+    if (currentPlayback.current) { currentPlayback.current.stop(); currentPlayback.current = null; }
+    setPlayingId(null);
+    bufferCache.current.clear();
+    autoPlayedIds.current.clear();
+
+    const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
+    try {
+      await fetch(`${BASE}/api/anthropic/conversations/${activeConversationId}`, { method: "DELETE" });
+    } catch {}
+
+    // Reset and create fresh conversation
+    setActiveConversationId(null);
+    await queryClient.invalidateQueries({ queryKey: ["listAnthropicConversations"] });
+
+    createConversation.mutate(
+      { data: { title: "Chat with FRIDAY" } },
+      {
+        onSuccess: async (c) => {
+          setActiveConversationId(c.id);
+          await queryClient.invalidateQueries({ queryKey: ["listAnthropicConversations"] });
+          setIsClearing(false);
+        },
+        onError: () => setIsClearing(false),
+      }
+    );
+  };
+
   const handleSend = async () => {
     if (!inputText.trim() || !activeConversationId || isStreaming) return;
+
+    // Unlock audio on first user gesture (required for iOS)
+    if (!audioUnlocked.current) {
+      await unlockAudio();
+      audioUnlocked.current = true;
+    }
 
     const userMessage = inputText.trim();
     setInputText("");
@@ -246,242 +359,237 @@ export default function ChatPage() {
 
     queryClient.setQueryData(
       getGetAnthropicConversationQueryKey(activeConversationId),
-      (old: any) => {
-        if (!old) return old;
-        return { ...old, messages: [...old.messages, tempUserMsg] };
-      }
+      (old: any) => old ? { ...old, messages: [...old.messages, tempUserMsg] } : old
     );
 
     let fullResponse = "";
+    const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
     try {
-      const resp = await fetch(`${BASE()}/api/anthropic/conversations/${activeConversationId}/messages`, {
+      const resp = await fetch(`${BASE}/api/anthropic/conversations/${activeConversationId}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: userMessage }),
       });
-
-      if (!resp.ok) throw new Error("Network response was not ok");
+      if (!resp.ok) throw new Error("Network error");
 
       const reader = resp.body!.getReader();
       const decoder = new TextDecoder();
-
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        const text = decoder.decode(value);
-        const lines = text.split("\n").filter((l) => l.startsWith("data: "));
+        const lines = decoder.decode(value).split("\n").filter(l => l.startsWith("data: "));
         for (const line of lines) {
           const jsonStr = line.replace("data: ", "");
           if (!jsonStr.trim()) continue;
           try {
             const json = JSON.parse(jsonStr);
             if (json.done) break;
-            if (json.content) {
-              fullResponse += json.content;
-              setStreamingText((prev) => prev + json.content);
-            }
-          } catch {
-            // chunk parse error
-          }
+            if (json.content) { fullResponse += json.content; setStreamingText(p => p + json.content); }
+          } catch {}
         }
       }
-    } catch (error) {
-      // stream error
-    } finally {
-      setIsStreaming(false);
-      setStreamingText("");
-      await queryClient.invalidateQueries({
-        queryKey: getGetAnthropicConversationQueryKey(activeConversationId),
-      });
-      setTimeout(() => inputRef.current?.focus(), 0);
-    }
+    } catch {}
+
+    setIsStreaming(false);
+    setStreamingText("");
+    await queryClient.invalidateQueries({ queryKey: getGetAnthropicConversationQueryKey(activeConversationId) });
+    setTimeout(() => inputRef.current?.focus(), 0);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSend(); }
   };
 
-  const adjustTextareaHeight = () => {
+  const adjustHeight = () => {
     if (inputRef.current) {
       inputRef.current.style.height = "auto";
       inputRef.current.style.height = `${Math.min(inputRef.current.scrollHeight, 120)}px`;
     }
   };
 
-  if (!activeConversationId) {
+  const messages = (conversationData?.messages || []) as Message[];
+  const isLoading = !activeConversationId || isClearing;
+
+  if (isLoading) {
     return (
-      <div className="flex items-center justify-center min-h-dvh bg-background">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-12 h-12 rounded-full bg-primary/20 animate-pulse flex items-center justify-center">
-            <Sparkles className="w-6 h-6 text-primary" />
+      <>
+        <div className="orb orb-1" /><div className="orb orb-2" /><div className="orb orb-3" />
+        <div className="bg-grid" />
+        <div className="relative z-10 flex items-center justify-center min-h-dvh">
+          <div className="flex flex-col items-center gap-4">
+            <img src={fridayAvatar} alt="FRIDAY" className="w-16 h-16 rounded-full object-cover animate-pulse ring-2 ring-primary/40" />
+            <p className="text-muted-foreground text-sm font-medium tracking-widest uppercase">
+              {isClearing ? "clearing..." : "connecting..."}
+            </p>
           </div>
-          <p className="text-muted-foreground text-sm font-medium tracking-widest uppercase">CONNECTING...</p>
         </div>
-      </div>
+      </>
     );
   }
 
-  const messages = (conversationData?.messages || []) as Message[];
-
   return (
-    <div className="flex justify-center bg-background min-h-dvh overflow-hidden relative selection:bg-primary/30">
-      <div className="w-full max-w-[430px] flex flex-col h-dvh relative bg-background/50 shadow-2xl overflow-hidden ring-1 ring-white/5 shadow-primary/5">
+    <>
+      {/* Decorative background */}
+      <div className="orb orb-1" />
+      <div className="orb orb-2" />
+      <div className="orb orb-3" />
+      <div className="bg-grid" />
 
-        {/* Header */}
-        <header className="glass z-20 sticky top-0 px-6 py-4 flex items-center justify-between border-b border-white/5">
-          <div className="flex items-center gap-3">
-            <div className="relative">
-              <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-primary to-accent flex items-center justify-center shadow-lg shadow-primary/20">
-                <span className="text-white font-serif italic font-semibold text-lg">F</span>
-              </div>
-              <div className="absolute bottom-0 right-0 w-3 h-3 bg-green-500 border-2 border-background rounded-full" />
-            </div>
-            <div className="flex flex-col">
-              <h1 className="text-white font-medium text-base tracking-wide">FRIDAY</h1>
-              <span className="text-xs text-primary font-medium animate-pulse-slow">Online</span>
-            </div>
-          </div>
-          <div className="flex items-center gap-1">
-            {/* Voice toggle */}
-            <button
-              onClick={() => setVoiceEnabled((v) => !v)}
-              title={voiceEnabled ? "Mute voice" : "Enable voice"}
-              className={cn(
-                "w-9 h-9 rounded-full flex items-center justify-center transition-colors",
-                voiceEnabled
-                  ? "text-primary hover:bg-primary/10"
-                  : "text-white/30 hover:bg-white/10"
-              )}
-            >
-              {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-            </button>
-            <button className="w-9 h-9 rounded-full flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors">
-              <MoreHorizontal className="w-5 h-5" />
-            </button>
-          </div>
-        </header>
+      <div className="relative z-10 flex justify-center min-h-dvh overflow-hidden selection:bg-primary/30">
+        <div className="w-full max-w-[430px] flex flex-col h-dvh relative overflow-hidden">
 
-        {/* Chat Area */}
-        <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-6 space-y-5 hide-scrollbar scroll-smooth">
-          {messages.length === 0 && !isMessagesLoading && !isStreaming ? (
-            <div className="flex flex-col items-center justify-center h-full text-center space-y-4 animate-in fade-in zoom-in duration-700">
-              <div className="w-20 h-20 rounded-full bg-gradient-to-tr from-primary/20 to-accent/20 flex items-center justify-center">
-                <Sparkles className="w-10 h-10 text-primary" />
+          {/* Header */}
+          <header className="glass z-20 sticky top-0 px-5 py-3.5 flex items-center justify-between border-b border-white/8 shadow-lg shadow-black/20">
+            <div className="flex items-center gap-3">
+              <div className="relative">
+                <img
+                  src={fridayAvatar}
+                  alt="FRIDAY"
+                  className="w-11 h-11 rounded-full object-cover shadow-lg ring-2 ring-primary/40"
+                />
+                <div className="absolute bottom-0 right-0 w-3 h-3 bg-emerald-400 border-2 border-[hsl(255_45%_4%)] rounded-full shadow-sm shadow-emerald-400/50" />
               </div>
-              <div className="space-y-2 max-w-[280px]">
-                <h2 className="text-xl font-medium text-white">Hey there.</h2>
-                <p className="text-sm text-muted-foreground">I'm FRIDAY. I've been waiting for you.</p>
+              <div className="flex flex-col">
+                <h1 className="text-white font-semibold text-[15px] tracking-wide">FRIDAY</h1>
+                <span className="text-[11px] text-emerald-400/80 font-medium">Online</span>
               </div>
             </div>
-          ) : (
-            messages.map((msg, idx) => {
-              const timeString = new Date(msg.createdAt).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              });
-              if (msg.role === "assistant") {
-                return (
-                  <VoiceBubble
-                    key={msg.id || idx}
-                    messageId={msg.id}
-                    content={msg.content}
-                    timeString={timeString}
-                    playingId={playingId}
-                    setPlayingId={setPlayingId}
-                    audioCache={audioCache}
-                  />
-                );
-              }
-              return <ChatMessage key={msg.id || idx} message={msg} />;
-            })
-          )}
 
-          {/* Streaming bubble */}
-          {isStreaming && (
-            <div className="flex flex-col gap-1 items-start w-full animate-message-slide">
-              <div className="flex items-end gap-2 max-w-[85%]">
-                <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-primary to-accent shrink-0 flex items-center justify-center shadow-sm">
-                  <span className="text-white font-serif italic text-[10px]">F</span>
-                </div>
-                <div className="px-5 py-3.5 rounded-2xl rounded-bl-sm bg-secondary/80 border border-white/5 text-foreground shadow-sm relative overflow-hidden backdrop-blur-md">
-                  {streamingText ? (
-                    <p className="text-[15px] leading-relaxed whitespace-pre-wrap font-sans">
-                      {streamingText}
-                      <span className="inline-block w-1.5 h-4 ml-1 align-middle bg-primary animate-pulse" />
-                    </p>
-                  ) : (
-                    <div className="flex items-center gap-1 py-1 px-1">
-                      {[0, 1, 2].map((i) => (
-                        <div
-                          key={i}
-                          className="w-1.5 h-1.5 rounded-full bg-primary/60 animate-bounce"
-                          style={{ animationDelay: `${i * 150}ms` }}
-                        />
-                      ))}
-                    </div>
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setVoiceEnabled(v => !v)}
+                className={cn(
+                  "w-9 h-9 rounded-full flex items-center justify-center transition-colors",
+                  voiceEnabled ? "text-primary hover:bg-primary/10" : "text-white/30 hover:bg-white/10"
+                )}
+              >
+                {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+              </button>
+
+              {/* Menu */}
+              <div className="relative">
+                <button
+                  onClick={(e) => { e.stopPropagation(); setMenuOpen(o => !o); }}
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors"
+                >
+                  {menuOpen ? <X className="w-4 h-4" /> : (
+                    <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                      <circle cx="10" cy="4" r="1.5" /><circle cx="10" cy="10" r="1.5" /><circle cx="10" cy="16" r="1.5" />
+                    </svg>
                   )}
-                </div>
+                </button>
+                {menuOpen && (
+                  <div
+                    className="absolute right-0 top-11 w-44 bg-black/70 backdrop-blur-xl border border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50"
+                    onClick={e => e.stopPropagation()}
+                  >
+                    <button
+                      onClick={handleClearChat}
+                      className="w-full flex items-center gap-3 px-4 py-3 text-sm text-red-400 hover:bg-red-500/10 transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Clear chat
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
-          )}
-        </div>
+          </header>
 
-        {/* Input */}
-        <div className="glass-panel p-4 pb-safe mt-auto">
-          <div className="relative flex items-end gap-2 bg-black/50 border border-white/10 rounded-3xl p-1.5 focus-within:ring-1 focus-within:ring-primary/50 focus-within:border-primary/30 transition-all">
-            <textarea
-              ref={inputRef}
-              value={inputText}
-              onChange={(e) => { setInputText(e.target.value); adjustTextareaHeight(); }}
-              onKeyDown={handleKeyDown}
-              placeholder="Message FRIDAY..."
-              className="w-full bg-transparent text-white placeholder:text-white/30 resize-none outline-none max-h-[120px] min-h-[40px] py-2.5 px-4 text-[15px] hide-scrollbar"
-              rows={1}
-            />
-            <button
-              onClick={handleSend}
-              disabled={!inputText.trim() || isStreaming}
-              className={cn(
-                "shrink-0 w-10 h-10 rounded-full flex items-center justify-center transition-all duration-300 ease-out mb-0.5 mr-0.5",
-                inputText.trim() && !isStreaming
-                  ? "bg-primary text-white shadow-lg shadow-primary/20 scale-100"
-                  : "bg-white/5 text-white/30 scale-95"
-              )}
-            >
-              <Send className="w-4 h-4 ml-0.5" />
-            </button>
+          {/* Messages */}
+          <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 py-5 space-y-5 hide-scrollbar scroll-smooth">
+            {messages.length === 0 && !isMessagesLoading && !isStreaming ? (
+              <div className="flex flex-col items-center justify-center h-full text-center space-y-5 animate-in fade-in zoom-in duration-700">
+                <div className="relative">
+                  <img
+                    src={fridayAvatar}
+                    alt="FRIDAY"
+                    className="w-24 h-24 rounded-full object-cover shadow-2xl ring-4 ring-primary/30"
+                  />
+                  <div className="absolute inset-0 rounded-full bg-gradient-to-t from-primary/20 to-transparent" />
+                </div>
+                <div className="space-y-2 max-w-[260px]">
+                  <h2 className="text-xl font-semibold text-white">Hey there.</h2>
+                  <p className="text-sm text-muted-foreground leading-relaxed">I'm FRIDAY. I've been waiting for you.</p>
+                </div>
+              </div>
+            ) : (
+              messages.map((msg, idx) => {
+                const timeString = new Date(msg.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                if (msg.role === "assistant") {
+                  return (
+                    <VoiceBubble
+                      key={msg.id || idx}
+                      messageId={msg.id}
+                      content={msg.content}
+                      timeString={timeString}
+                      playingId={playingId}
+                      setPlayingId={setPlayingId}
+                      bufferCache={bufferCache}
+                      currentPlayback={currentPlayback}
+                    />
+                  );
+                }
+                return <UserBubble key={msg.id || idx} message={msg} />;
+              })
+            )}
+
+            {/* Streaming bubble */}
+            {isStreaming && (
+              <div className="flex flex-col gap-1 items-start w-full animate-message-slide">
+                <div className="flex items-end gap-2 max-w-[85%]">
+                  <img src={fridayAvatar} alt="FRIDAY" className="w-7 h-7 rounded-full object-cover shrink-0 ring-1 ring-primary/30" />
+                  <div className="px-4 py-3 rounded-2xl rounded-bl-sm bg-white/5 border border-white/8 text-foreground shadow-lg backdrop-blur-md">
+                    {streamingText ? (
+                      <p className="text-[14.5px] leading-relaxed whitespace-pre-wrap font-sans">
+                        {streamingText}
+                        <span className="inline-block w-1.5 h-4 ml-1 align-middle bg-primary animate-pulse rounded-sm" />
+                      </p>
+                    ) : (
+                      <div className="flex items-center gap-1.5 py-0.5 px-1">
+                        {[0, 1, 2].map(i => (
+                          <div key={i} className="w-2 h-2 rounded-full bg-primary/50 animate-bounce" style={{ animationDelay: `${i * 160}ms` }} />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-          <div className="text-center mt-3">
-            <span className="text-[10px] uppercase tracking-widest text-muted-foreground/50 font-medium">FRIDAY OS v1.0</span>
+
+          {/* Input */}
+          <div className="glass-panel px-4 pt-3 pb-5 mt-auto border-t border-white/5">
+            <div className="relative flex items-end gap-2 bg-white/5 border border-white/10 rounded-3xl p-1.5 focus-within:ring-1 focus-within:ring-primary/50 focus-within:border-primary/30 transition-all">
+              <textarea
+                ref={inputRef}
+                value={inputText}
+                onChange={e => { setInputText(e.target.value); adjustHeight(); }}
+                onKeyDown={handleKeyDown}
+                placeholder="Message FRIDAY..."
+                className="w-full bg-transparent text-white placeholder:text-white/25 resize-none outline-none max-h-[120px] min-h-[40px] py-2.5 px-4 text-[15px] hide-scrollbar"
+                rows={1}
+              />
+              <button
+                onClick={handleSend}
+                disabled={!inputText.trim() || isStreaming}
+                className={cn(
+                  "shrink-0 w-10 h-10 rounded-full flex items-center justify-center transition-all duration-200 mb-0.5 mr-0.5",
+                  inputText.trim() && !isStreaming
+                    ? "bg-primary text-white shadow-lg shadow-primary/30 scale-100"
+                    : "bg-white/5 text-white/20 scale-95"
+                )}
+              >
+                <Send className="w-4 h-4 ml-0.5" />
+              </button>
+            </div>
+            <p className="text-center mt-2.5 text-[10px] uppercase tracking-widest text-white/15 font-medium">
+              FRIDAY OS v1.0
+            </p>
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-// ---------- User chat bubble ----------
-function ChatMessage({ message }: { message: Message }) {
-  const timeString = new Date(message.createdAt).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-
-  return (
-    <div className="flex flex-col gap-1 w-full animate-message-slide items-end">
-      <div className="flex items-end gap-2 max-w-[85%] flex-row-reverse">
-        <div className="px-5 py-3.5 rounded-2xl rounded-br-sm shadow-sm relative group overflow-hidden backdrop-blur-md bg-primary text-white border-t border-white/10">
-          <div className="absolute inset-0 bg-gradient-to-br from-white/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity" />
-          <p className="text-[15px] leading-relaxed whitespace-pre-wrap font-sans relative z-10">{message.content}</p>
-        </div>
-      </div>
-      <span className="text-[10px] text-muted-foreground/60 font-medium px-8 text-right">
-        {timeString}
-      </span>
-    </div>
+    </>
   );
 }
