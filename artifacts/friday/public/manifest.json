@@ -1,0 +1,14 @@
+{
+  "name": "FRIDAY",
+  "short_name": "FRIDAY",
+  "description": "Your Gen Z AI best friend",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080612",
+  "theme_color": "#7c3aed",
+  "orientation": "portrait",
+  "icons": [
+    { "src": "/friday-avatar.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/friday-avatar.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
